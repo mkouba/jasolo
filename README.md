@@ -330,18 +330,19 @@ jasolo is not published to Maven Central - the released artifacts are
 attached to a GitHub Release: the stdio uber-jar (exposed to JBang through
 the repo-root `jbang-catalog.json`) and native executables.
 
-1. Set the release version: `mvn versions:set -DnewVersion=0.1.0`
-2. Point the `script-ref` in `jbang-catalog.json` at the release asset URL
-   of that version
-3. Build and test the release artifacts:
-   `mvn clean verify -Dprod` (uber-jar) and
-   `mvn verify -Dprod -Dnative` (native executable; use
-   `-Dquarkus.native.container-build=true` to build for a foreign platform)
-4. Commit, tag (`0.1.0`) and push, including the tag
-5. Create a GitHub Release for the tag and attach:
-   - `target/jasolo-0.1.0-runner.jar` (the uber-jar)
-   - `target/jasolo-0.1.0-runner` renamed to
-     `jasolo-0.1.0-<os>-<arch>` (e.g. `jasolo-0.1.0-linux-x86_64`) - one
-     file per platform you built for
-6. Bump the version to the next development version
+1. Run `./release.sh 0.1.0` (add `--native` to also build the native
+   executable for this platform, or `--container` to build it in a container
+   for Linux). The script sets the version, updates the `script-ref` in
+   `jbang-catalog.json`, builds and tests with `-Dprod`, and collects the
+   assets in `release/0.1.0/`:
+   - `jasolo-0.1.0-runner.jar` (the uber-jar)
+   - `jasolo-0.1.0-<os>-<arch>` (native executable, e.g.
+     `jasolo-0.1.0-linux-x86_64`) - run the script on each platform you
+     release for
+   - a `.sha256` file for each of the above (verify with
+     `sha256sum -c jasolo-0.1.0-runner.jar.sha256`)
+2. Review `git diff`, commit, tag (`0.1.0`) and push, including the tag
+3. Create a GitHub Release for the tag and attach everything from
+   `release/0.1.0/`
+4. Bump the version to the next development version
    (`mvn versions:set -DnewVersion=0.2.0-SNAPSHOT`) and commit
