@@ -189,4 +189,79 @@ class GitRepoResolverTest {
             throw new IllegalStateException("prerequisites not met");
         }
     }
+
+    private Path createRelocatedRepo() throws IOException {
+        Path repo = base.resolve("roots/relocated");
+        String pom = """
+                <project xmlns="http://maven.apache.org/POM/4.0.0">
+                    <modelVersion>4.0.0</modelVersion>
+                    <groupId>org.example</groupId>
+                    <artifactId>%s</artifactId>
+                    <version>1.0.0</version>
+                    %s
+                </project>
+                """;
+        // 1.0.0: moved-lib is the root module
+        Files.createDirectories(repo.resolve("src/main/java/org/example"));
+        Files.writeString(repo.resolve("pom.xml"), pom.formatted("moved-lib", ""));
+        Files.writeString(repo.resolve("src/main/java/org/example/Moved.java"),
+                "package org.example;\npublic class Moved { /* old */ }\n");
+        Fixtures.git(repo.getParent(), "init", "-q", "-b", "main", repo.toString());
+        Fixtures.git(repo, "config", "user.email", "test@example.com");
+        Fixtures.git(repo, "config", "user.name", "jasolo test");
+        Fixtures.git(repo, "config", "commit.gpgsign", "false");
+        Fixtures.git(repo, "add", "-A");
+        Fixtures.git(repo, "commit", "-q", "-m", "1.0.0");
+        Fixtures.git(repo, "tag", "1.0.0");
+        // main: moved-lib is a submodule in moved-lib/, nested under a pom aggregator
+        Fixtures.git(repo, "rm", "-q", "-r", "src");
+        Files.createDirectories(repo.resolve("moved-lib/src/main/java/org/example"));
+        Files.writeString(repo.resolve("pom.xml"), pom.formatted("moved-parent",
+                "<packaging>pom</packaging><modules><module>moved-lib</module></modules>"));
+        Files.writeString(repo.resolve("moved-lib/pom.xml"), pom.formatted("moved-lib", ""));
+        Files.writeString(repo.resolve("moved-lib/src/main/java/org/example/Moved.java"),
+                "package org.example;\npublic class Moved { /* new */ }\n");
+        Fixtures.git(repo, "add", "-A");
+        Fixtures.git(repo, "commit", "-q", "-m", "restructure");
+        return repo;
+    }
+
+    @Test
+    void moduleDirResolvedPerRef() throws IOException {
+        createRelocatedRepo();
+        GitRepoResolver r = new GitRepoResolver(TestConfigs.of(base.resolve("roots"), null),
+                new GitRepoIndex(TestConfigs.of(base.resolve("roots"), null)),
+                List.of(new ShowGitAccessStrategy()));
+
+        // the working copy has the module in moved-lib/, the tag at the root
+        Optional<LocatedSources> tag = r.locate(Gav.parse("org.example:moved-lib:1.0.0"));
+        assertTrue(tag.isPresent());
+        assertTrue(tag.get().exact());
+        assertFalse(tag.get().origin().contains("module"), tag.get().origin());
+        assertTrue(tag.get().read("org.example.Moved").orElseThrow().contains("old"));
+        assertEquals(List.of("org.example.Moved"), tag.get().listFqcns());
+
+        Optional<LocatedSources> snapshot = r.locate(Gav.parse("org.example:moved-lib:1.0.1-SNAPSHOT"));
+        assertTrue(snapshot.isPresent());
+        assertTrue(snapshot.get().origin().contains("module moved-lib"), snapshot.get().origin());
+        assertTrue(snapshot.get().read("org.example.Moved").orElseThrow().contains("new"));
+    }
+
+    @Test
+    void declinesWhenModuleMissingAtRef() throws IOException {
+        Path repo = createRelocatedRepo();
+        // a tag at which the module does not exist at all
+        Fixtures.git(repo, "checkout", "-q", "--orphan", "empty");
+        Fixtures.git(repo, "rm", "-q", "-rf", ".");
+        Files.writeString(repo.resolve("README"), "nothing here\n");
+        Fixtures.git(repo, "add", "-A");
+        Fixtures.git(repo, "commit", "-q", "-m", "empty");
+        Fixtures.git(repo, "tag", "0.5.0");
+        Fixtures.git(repo, "checkout", "-q", "main");
+        GitRepoResolver r = new GitRepoResolver(TestConfigs.of(base.resolve("roots"), null),
+                new GitRepoIndex(TestConfigs.of(base.resolve("roots"), null)),
+                List.of(new ShowGitAccessStrategy()));
+
+        assertTrue(r.locate(Gav.parse("org.example:moved-lib:0.5.0")).isEmpty());
+    }
 }
