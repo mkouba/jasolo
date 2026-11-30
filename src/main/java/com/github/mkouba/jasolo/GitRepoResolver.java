@@ -2,8 +2,10 @@ package com.github.mkouba.jasolo;
 
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
@@ -45,6 +47,8 @@ public class GitRepoResolver implements SourceResolver {
     private final GitAccessStrategy strategy;
     // ref sets cached per repository, see resolveRef()
     private final ConcurrentMap<Path, Refs> refsCache = new ConcurrentHashMap<>();
+    // module dirs per "repo@tag", see resolveModuleDir()
+    private final ConcurrentMap<String, Map<String, String>> moduleDirsCache = new ConcurrentHashMap<>();
 
     @Inject
     GitRepoResolver(JasoloConfig config, Instance<GitAccessStrategy> strategies) {
@@ -79,6 +83,16 @@ public class GitRepoResolver implements SourceResolver {
             LOG.debugf("No git ref found for version %s in %s", gav.version(), module.repoDir());
             return Optional.empty();
         }
+        String moduleDir = resolveModuleDir(module, ref, gav);
+        if (moduleDir == null) {
+            LOG.debugf("Module %s not found at ref %s in %s - declining", gav.ga(), ref.name(), module.repoDir());
+            return Optional.empty();
+        }
+        if (!moduleDir.equals(module.moduleDir())) {
+            LOG.debugf("Module %s is in '%s' at ref %s, not in '%s' as in the working copy", gav.ga(), moduleDir,
+                    ref.name(), module.moduleDir());
+            module = new GitRepoIndex.ModuleLocation(module.repoDir(), moduleDir);
+        }
         List<String> warnings = List.of();
         if (!ref.exact()) {
             warnings = List.of("No tag matches version " + gav.version() + " in " + module.repoDir()
@@ -90,6 +104,110 @@ public class GitRepoResolver implements SourceResolver {
             LOG.infof("%s located in %s at ref %s", gav, module.repoDir(), ref.name());
         }
         return Optional.of(new GitSources(module, ref, strategy, warnings));
+    }
+
+    /**
+     * Finds the directory of the module at the given ref: the module layout
+     * may differ from the working copy the index was built from. Returns
+     * {@code null} if the module has no sources at the ref.
+     */
+    private String resolveModuleDir(GitRepoIndex.ModuleLocation module, ResolvedRef ref, Gav gav) {
+        Path repoDir = module.repoDir();
+        String ga = gav.ga();
+        // fast path: the module is where the working copy has it
+        if (hasSources(repoDir, ref.name(), module.moduleDir())
+                && ga.equals(pomGa(repoDir, ref.name(), module.moduleDir()))) {
+            return module.moduleDir();
+        }
+        // the layout changed - walk the module tree at the ref; tags are
+        // immutable, so only their module maps are cached
+        boolean cacheable = !gav.isSnapshot() && ref.exact();
+        Map<String, String> modules = null;
+        String cacheKey = repoDir + "@" + ref.name();
+        if (cacheable) {
+            modules = moduleDirsCache.get(cacheKey);
+        }
+        if (modules == null) {
+            modules = walkModules(repoDir, ref.name());
+            if (cacheable) {
+                moduleDirsCache.put(cacheKey, modules);
+            }
+        }
+        String moduleDir = modules.get(ga);
+        return moduleDir != null && hasSources(repoDir, ref.name(), moduleDir) ? moduleDir : null;
+    }
+
+    private boolean hasSources(Path repoDir, String ref, String moduleDir) {
+        String srcDir = (moduleDir.isEmpty() ? "" : moduleDir + "/") + "src/main/java";
+        try {
+            return !strategy.listFiles(repoDir, ref, srcDir).isEmpty();
+        } catch (RuntimeException e) {
+            LOG.debugf(e, "Unable to list %s at ref %s in %s", srcDir, ref, repoDir);
+            return false;
+        }
+    }
+
+    private String pomGa(Path repoDir, String ref, String moduleDir) {
+        PomInfo pom = readPom(repoDir, ref, moduleDir);
+        return pom == null || pom.groupId == null ? null : pom.groupId + ":" + pom.artifactId;
+    }
+
+    private PomInfo readPom(Path repoDir, String ref, String moduleDir) {
+        String path = (moduleDir.isEmpty() ? "" : moduleDir + "/") + "pom.xml";
+        Optional<String> content = strategy.readFile(repoDir, ref, path);
+        if (content.isEmpty()) {
+            return null;
+        }
+        try {
+            return PomInfo.parse(content.get(), path + " at ref " + ref);
+        } catch (RuntimeException e) {
+            LOG.debugf(e, "Skipping unparsable %s at ref %s in %s", path, ref, repoDir);
+            return null;
+        }
+    }
+
+    /**
+     * @return {@code groupId:artifactId -> module dir} of the jar-like modules
+     *         reachable from the root pom at the ref
+     */
+    private Map<String, String> walkModules(Path repoDir, String ref) {
+        Map<String, String> result = new HashMap<>();
+        walkModule(repoDir, ref, "", result, new HashSet<>());
+        return Map.copyOf(result);
+    }
+
+    private void walkModule(Path repoDir, String ref, String moduleDir, Map<String, String> result,
+            Set<String> visited) {
+        if (!visited.add(moduleDir)) {
+            return;
+        }
+        PomInfo pom = readPom(repoDir, ref, moduleDir);
+        if (pom == null) {
+            return;
+        }
+        if (pom.groupId != null && !"pom".equals(pom.packaging)) {
+            result.putIfAbsent(pom.groupId + ":" + pom.artifactId, moduleDir);
+        }
+        for (String child : pom.modules) {
+            String childDir = normalizeModuleDir(moduleDir, child);
+            if (childDir != null) {
+                walkModule(repoDir, ref, childDir, result, visited);
+            }
+        }
+    }
+
+    /**
+     * @return the repo-relative directory of a {@code <module>} entry, or
+     *         {@code null} if it points outside of the repo
+     */
+    private static String normalizeModuleDir(String parentDir, String module) {
+        String cleaned = module.replace('\\', '/');
+        if (cleaned.endsWith("/pom.xml")) {
+            cleaned = cleaned.substring(0, cleaned.length() - "/pom.xml".length());
+        }
+        Path normalized = Path.of(parentDir).resolve(cleaned).normalize();
+        String dir = normalized.toString().replace('\\', '/');
+        return dir.startsWith("..") ? null : dir;
     }
 
     /**

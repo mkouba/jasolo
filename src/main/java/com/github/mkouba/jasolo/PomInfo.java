@@ -1,6 +1,9 @@
 package com.github.mkouba.jasolo;
 
+import java.io.ByteArrayInputStream;
+import java.io.IOException;
 import java.io.InputStream;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
@@ -37,6 +40,22 @@ final class PomInfo {
 
     static PomInfo parse(Path pomPath) {
         try (InputStream in = Files.newInputStream(pomPath)) {
+            return parse(in, pomPath.toString());
+        } catch (IOException e) {
+            throw new IllegalStateException("Unable to parse " + pomPath, e);
+        }
+    }
+
+    /**
+     * @param content the pom file content, e.g. read from a git ref
+     * @param description what the pom is, for error messages
+     */
+    static PomInfo parse(String content, String description) {
+        return parse(new ByteArrayInputStream(content.getBytes(StandardCharsets.UTF_8)), description);
+    }
+
+    private static PomInfo parse(InputStream in, String pomPath) {
+        try {
             DocumentBuilderFactory factory = DocumentBuilderFactory.newInstance();
             factory.setFeature("http://apache.org/xml/features/disallow-doctype-decl", true);
             Document document = factory.newDocumentBuilder().parse(in);
